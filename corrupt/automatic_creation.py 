@@ -1,11 +1,13 @@
 import torch 
 import json
+import csv
+import re
 from vllm import LLM, SamplingParams
-from typing import Literal,Union
+from typing import Literal, Union, Optional
 import os
-import json
+from pathlib import Path
 from pydantic import BaseModel
-from typing import List,Field
+from typing import List, Field
 import random 
 from copy import deepcopy
 import math
@@ -621,3 +623,398 @@ class HallucinationAuto():
         
         print(f"Done: {len(generated)} rows saved to {output_path}, {skipped} skipped")
         return generated
+
+    #------------------------------------------------------
+    # Dataset export
+    #------------------------------------------------------
+
+    # RAGTruth CSV columns (matches wandb/RAGTruth-processed)
+    _RAGTRUTH_FIELDS = [
+        "id", "query", "context", "output", "task_type", "quality",
+        "model", "temperature", "hallucination_labels",
+        "hallucination_labels_processed", "input_str",
+    ]
+
+    # Removes [tag]/[/tag] annotation markers from text
+    _TAG_RE = re.compile(r"\[/?[A-Za-z_][A-Za-z0-9_]*\]")
+
+    @staticmethod
+    def _strip_tags(text: str) -> str:
+        return HallucinationAuto._TAG_RE.sub("", text)
+
+    @staticmethod
+    def _ragtruth_label(text: str, clean_output: str, label_type: str,
+                        meta: str, implicit_true: bool = False,
+                        due_to_null: bool = False) -> dict:
+        start = clean_output.find(text) if text else -1
+        end = start + len(text) if start != -1 else -1
+        return {
+            "start": start,
+            "end": end,
+            "text": text,
+            "meta": meta,
+            "label_type": label_type,
+            "implicit_true": implicit_true,
+            "due_to_null": due_to_null,
+        }
+
+    def _ragtruth_labels_type1(self, item: dict, clean_output: str) -> tuple:
+        labels = []
+        for span in item.get("eval_spans", []):
+            implicit_true = span.get("implicit_true", False)
+            due_to_null = span.get("due_to_null", False)
+            if implicit_true or due_to_null:
+                continue
+            meta = span.get("meta", "")
+            original_val = ""
+            for line in meta.split("\n"):
+                if line.startswith("Original: "):
+                    original_val = line[len("Original: "):]
+                    break
+            if not original_val:
+                continue
+            labels.append(self._ragtruth_label(
+                text=original_val,
+                clean_output=clean_output,
+                label_type=span.get("label_type", "Evident Conflict"),
+                meta=meta,
+                implicit_true=implicit_true,
+                due_to_null=due_to_null,
+            ))
+        summary = item.get("eval_summary", {"evident_conflict": 0, "baseless_info": 0})
+        return labels, summary
+
+    def _ragtruth_labels_type2(self, item: dict, clean_output: str) -> tuple:
+        labels = []
+        evident_conflict = 0
+        baseless_info = 0
+        for span in item.get("hallucination_spans", []):
+            text = span.get("original_value") or self._strip_tags(span.get("span_text", ""))
+            label_type = span.get("label_type", "")
+            meta = f"{label_type.upper().replace(' ', '_')}\nSpan: {text}"
+            labels.append(self._ragtruth_label(
+                text=text,
+                clean_output=clean_output,
+                label_type=label_type,
+                meta=meta,
+            ))
+            if label_type == "Evident Conflict":
+                evident_conflict += 1
+            elif label_type == "Baseless Info":
+                baseless_info += 1
+        summary = {"evident_conflict": evident_conflict, "baseless_info": baseless_info}
+        return labels, summary
+
+    def _ragtruth_labels_type3(self, item: dict, clean_output: str) -> tuple:
+        comment = item.get("overgeneration_comment", "")
+        labels = []
+        if comment:
+            labels.append(self._ragtruth_label(
+                text=comment,
+                clean_output=clean_output,
+                label_type="Overgeneration",
+                meta=f"OVERGENERATION\n{comment}",
+            ))
+        summary = {"evident_conflict": 0, "baseless_info": 0, "overgeneration": 1 if comment else 0}
+        return labels, summary
+
+    def _item_to_ragtruth_row(self, item: dict, row_id: int) -> dict:
+        """Convert a single raw hallucination item to a RAGTruth-compatible dict."""
+        h_type = item.get("hallucination_type", "")
+
+        if h_type == "type3_tool_overgen":
+            clean_output = item.get("overgenerated_answer", item.get("original_answer", ""))
+        else:
+            clean_output = self._strip_tags(item.get("tagged_answer", item.get("original_answer", "")))
+
+        if h_type == "type1_smart":
+            context = item.get("hallucinated_tool_response", item.get("tool_response", ""))
+            labels, summary = self._ragtruth_labels_type1(item, clean_output)
+        elif h_type == "type2_deletion":
+            context = item.get("tool_response", "")
+            labels, summary = self._ragtruth_labels_type2(item, clean_output)
+        elif h_type == "type3_tool_overgen":
+            context = item.get("tool_response", "")
+            labels, summary = self._ragtruth_labels_type3(item, clean_output)
+        else:
+            context = item.get("tool_response", "")
+            labels, summary = [], {"evident_conflict": 0, "baseless_info": 0}
+
+        system = item.get("system", "")
+        user_prompt = item.get("user_prompt", "")
+        tool_response = item.get("tool_response", "")
+        parts = []
+        if system:
+            parts.append(f"System:\n{system}")
+        parts.append(f"User:\n{user_prompt}")
+        parts.append(f"Tool Response:\n{tool_response}")
+        input_str = "\n\n".join(parts)
+
+        return {
+            "id": row_id,
+            "query": user_prompt,
+            "context": context,
+            "output": clean_output,
+            "task_type": h_type,
+            "quality": "good",
+            "model": "",
+            "temperature": "",
+            "hallucination_labels": json.dumps(labels),
+            "hallucination_labels_processed": json.dumps(summary),
+            "input_str": input_str,
+        }
+
+    def to_dataset(
+        self,
+        input_data,
+        output_format: Literal["json", "ragtruth"] = "ragtruth",
+        output_path: Optional[str] = None,
+    ):
+        """Convert generated hallucination data to a structured dataset.
+
+        Args:
+            input_data: Path to a JSON file from generate_type*_dataset, or a list of dicts.
+            output_format:
+                "ragtruth" (default) — RAGTruth-compatible CSV matching
+                    wandb/RAGTruth-processed schema (start/end offsets, meta, etc.).
+                "json" — list of converted row dicts, optionally saved to .json file.
+            output_path:
+                "ragtruth": .csv path. Defaults to <input_stem>_ragtruth.csv.
+                "json": .json path. If None, rows returned without saving.
+
+        Returns:
+            "ragtruth": path to written CSV (str).
+            "json" with output_path: path to written JSON (str).
+            "json" without output_path: list of row dicts.
+        """
+        if isinstance(input_data, (str, Path)):
+            input_path = Path(input_data)
+            with open(input_path, "r", encoding="utf-8") as f:
+                items = json.load(f)
+        else:
+            items = input_data
+            input_path = None
+
+        rows = [self._item_to_ragtruth_row(item, i + 1) for i, item in enumerate(items)]
+
+        if output_format == "json":
+            if output_path is not None:
+                out = Path(output_path)
+                with open(out, "w", encoding="utf-8") as f:
+                    json.dump(rows, f, ensure_ascii=False, indent=2)
+                return str(out)
+            return rows
+
+        # ragtruth -> CSV
+        if output_path is not None:
+            out = Path(output_path)
+        elif input_path is not None:
+            out = input_path.with_name(input_path.stem + "_ragtruth.csv")
+        else:
+            raise ValueError("output_path is required when input_data is a list")
+
+        with open(out, "w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=self._RAGTRUTH_FIELDS)
+            writer.writeheader()
+            writer.writerows(rows)
+
+        return str(out)
+
+
+    #------------------------------------------------------
+    # Dataset export
+    #------------------------------------------------------
+
+    # RAGTruth CSV columns (matches wandb/RAGTruth-processed)
+    _RAGTRUTH_FIELDS = [
+        "id", "query", "context", "output", "task_type", "quality",
+        "model", "temperature", "hallucination_labels",
+        "hallucination_labels_processed", "input_str",
+    ]
+
+    # Removes [tag]/[/tag] annotation markers from text
+    _TAG_RE = re.compile(r"\[/?[A-Za-z_][A-Za-z0-9_]*\]")
+
+    @staticmethod
+    def _strip_tags(text: str) -> str:
+        return HallucinationAuto._TAG_RE.sub("", text)
+
+    @staticmethod
+    def _ragtruth_label(text: str, clean_output: str, label_type: str,
+                        meta: str, implicit_true: bool = False,
+                        due_to_null: bool = False) -> dict:
+        start = clean_output.find(text) if text else -1
+        end = start + len(text) if start != -1 else -1
+        return {
+            "start": start,
+            "end": end,
+            "text": text,
+            "meta": meta,
+            "label_type": label_type,
+            "implicit_true": implicit_true,
+            "due_to_null": due_to_null,
+        }
+
+    def _ragtruth_labels_type1(self, item: dict, clean_output: str) -> tuple:
+        labels = []
+        for span in item.get("eval_spans", []):
+            implicit_true = span.get("implicit_true", False)
+            due_to_null = span.get("due_to_null", False)
+            if implicit_true or due_to_null:
+                continue
+            meta = span.get("meta", "")
+            original_val = ""
+            for line in meta.split("\n"):
+                if line.startswith("Original: "):
+                    original_val = line[len("Original: "):]
+                    break
+            if not original_val:
+                continue
+            labels.append(self._ragtruth_label(
+                text=original_val,
+                clean_output=clean_output,
+                label_type=span.get("label_type", "Evident Conflict"),
+                meta=meta,
+                implicit_true=implicit_true,
+                due_to_null=due_to_null,
+            ))
+        summary = item.get("eval_summary", {"evident_conflict": 0, "baseless_info": 0})
+        return labels, summary
+
+    def _ragtruth_labels_type2(self, item: dict, clean_output: str) -> tuple:
+        labels = []
+        evident_conflict = 0
+        baseless_info = 0
+        for span in item.get("hallucination_spans", []):
+            text = span.get("original_value") or self._strip_tags(span.get("span_text", ""))
+            label_type = span.get("label_type", "")
+            meta = label_type.upper().replace(" ", "_") + "\nSpan: " + text
+            labels.append(self._ragtruth_label(
+                text=text,
+                clean_output=clean_output,
+                label_type=label_type,
+                meta=meta,
+            ))
+            if label_type == "Evident Conflict":
+                evident_conflict += 1
+            elif label_type == "Baseless Info":
+                baseless_info += 1
+        summary = {"evident_conflict": evident_conflict, "baseless_info": baseless_info}
+        return labels, summary
+
+    def _ragtruth_labels_type3(self, item: dict, clean_output: str) -> tuple:
+        comment = item.get("overgeneration_comment", "")
+        labels = []
+        if comment:
+            labels.append(self._ragtruth_label(
+                text=comment,
+                clean_output=clean_output,
+                label_type="Overgeneration",
+                meta="OVERGENERATION\n" + comment,
+            ))
+        summary = {"evident_conflict": 0, "baseless_info": 0, "overgeneration": 1 if comment else 0}
+        return labels, summary
+
+    def _item_to_ragtruth_row(self, item: dict, row_id: int) -> dict:
+        h_type = item.get("hallucination_type", "")
+
+        is_overgen = h_type in ("type2_overgen", "type3_tool_overgen")
+        is_type1 = h_type.startswith("type1_")
+
+        if is_overgen:
+            clean_output = item.get("overgenerated_answer", item.get("original_answer", ""))
+        else:
+            clean_output = self._strip_tags(item.get("tagged_answer", item.get("original_answer", "")))
+
+        if is_type1:
+            context = item.get("hallucinated_tool_response", item.get("tool_response", ""))
+            labels, summary = self._ragtruth_labels_type1(item, clean_output)
+        elif h_type == "type2_deletion":
+            context = item.get("tool_response", "")
+            labels, summary = self._ragtruth_labels_type2(item, clean_output)
+        elif is_overgen:
+            context = item.get("tool_response", "")
+            labels, summary = self._ragtruth_labels_type3(item, clean_output)
+        else:
+            context = item.get("tool_response", "")
+            labels, summary = [], {"evident_conflict": 0, "baseless_info": 0}
+
+        system = item.get("system", "")
+        user_prompt = item.get("user_prompt", "")
+        tool_response = item.get("tool_response", "")
+        parts = []
+        if system:
+            parts.append("System:\n" + system)
+        parts.append("User:\n" + user_prompt)
+        parts.append("Tool Response:\n" + tool_response)
+        input_str = "\n\n".join(parts)
+
+        return {
+            "id": row_id,
+            "query": user_prompt,
+            "context": context,
+            "output": clean_output,
+            "task_type": h_type,
+            "quality": "good",
+            "model": "",
+            "temperature": "",
+            "hallucination_labels": json.dumps(labels),
+            "hallucination_labels_processed": json.dumps(summary),
+            "input_str": input_str,
+        }
+
+    def to_dataset(
+        self,
+        input_data,
+        output_format="ragtruth",
+        output_path=None,
+    ):
+        """Convert generated hallucination data to a structured dataset.
+
+        Args:
+            input_data: Path to a JSON file from generate_type*_dataset, or a list of dicts.
+            output_format:
+                "ragtruth" (default) -- RAGTruth-compatible CSV matching
+                    wandb/RAGTruth-processed schema (start/end offsets, meta, etc.).
+                "json" -- list of converted row dicts, optionally saved to .json file.
+            output_path:
+                "ragtruth": .csv path. Defaults to <input_stem>_ragtruth.csv.
+                "json": .json path. If None, rows returned in memory.
+
+        Returns:
+            "ragtruth": path to written CSV (str).
+            "json" with output_path: path to written JSON (str).
+            "json" without output_path: list of row dicts.
+        """
+        if isinstance(input_data, (str, Path)):
+            input_path = Path(input_data)
+            with open(input_path, "r", encoding="utf-8") as f:
+                items = json.load(f)
+        else:
+            items = input_data
+            input_path = None
+
+        rows = [self._item_to_ragtruth_row(item, i + 1) for i, item in enumerate(items)]
+
+        if output_format == "json":
+            if output_path is not None:
+                out = Path(output_path)
+                with open(out, "w", encoding="utf-8") as f:
+                    json.dump(rows, f, ensure_ascii=False, indent=2)
+                return str(out)
+            return rows
+
+        # ragtruth -> CSV
+        if output_path is not None:
+            out = Path(output_path)
+        elif input_path is not None:
+            out = input_path.with_name(input_path.stem + "_ragtruth.csv")
+        else:
+            raise ValueError("output_path is required when input_data is a list")
+
+        with open(out, "w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=self._RAGTRUTH_FIELDS)
+            writer.writeheader()
+            writer.writerows(rows)
+
+        return str(out)
